@@ -106,7 +106,79 @@ const selectedCount = computed(() => selectedFiles.value.length)
 const isMarkdownPreview = computed(() => isMarkdownPath(selectedFilePath.value))
 const renderedMarkdown = computed(() => fileContent.value ? renderMarkdown(fileContent.value.preview, selectedRepoPath.value, selectedFilePath.value) : '')
 const highlightedPreview = computed(() => fileContent.value ? renderCode(fileContent.value.preview, selectedFilePath.value) : '')
+type ResizablePane = 'sidebar' | 'changes'
+const layoutKey = 'mulitgit.workspaceLayout'
+const minimumWidth = { sidebar: 210, changes: 260 }
+const maximumWidth = 650
+
+function loadWorkspaceLayout() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(layoutKey) ?? '{}')
+    const width = (pane: ResizablePane) => Number.isFinite(saved?.[pane])
+      ? Math.max(minimumWidth[pane], Math.min(maximumWidth, saved[pane]))
+      : null
+    return { sidebar: width('sidebar'), changes: width('changes'), collapsed: saved?.collapsed === true }
+  } catch {
+    return { sidebar: null, changes: null, collapsed: false }
+  }
+}
+
+const workspaceLayout = ref(loadWorkspaceLayout())
+const sidebarPane = ref<HTMLElement | null>(null)
+const changesPane = ref<HTMLElement | null>(null)
+const draggingPane = ref<ResizablePane | null>(null)
+let paneDrag: { pointerId: number; startX: number; startWidth: number } | undefined
+
+function saveWorkspaceLayout() {
+  try { localStorage.setItem(layoutKey, JSON.stringify(workspaceLayout.value)) }
+  catch { /* Layout remains usable when browser storage is unavailable. */ }
+}
+
+function toggleSidebar() {
+  workspaceLayout.value.collapsed = !workspaceLayout.value.collapsed
+  saveWorkspaceLayout()
+}
+
+function paneWidth(pane: ResizablePane) {
+  return (pane === 'sidebar' ? sidebarPane.value : changesPane.value)?.getBoundingClientRect().width
+    ?? minimumWidth[pane]
+}
+
+function setPaneWidth(pane: ResizablePane, width: number) {
+  workspaceLayout.value[pane] = Math.round(Math.max(minimumWidth[pane], Math.min(maximumWidth, width)))
+}
+
+function startPaneResize(event: PointerEvent, pane: ResizablePane) {
+  if (event.button !== 0 || paneDrag) return
+  const handle = event.currentTarget as HTMLElement
+  handle.setPointerCapture(event.pointerId)
+  paneDrag = { pointerId: event.pointerId, startX: event.clientX, startWidth: paneWidth(pane) }
+  draggingPane.value = pane
+  event.preventDefault()
+}
+
+function movePaneResize(event: PointerEvent) {
+  if (paneDrag?.pointerId !== event.pointerId || !draggingPane.value) return
+  setPaneWidth(draggingPane.value, paneDrag.startWidth + event.clientX - paneDrag.startX)
+}
+
+function finishPaneResize(event: PointerEvent) {
+  if (paneDrag?.pointerId !== event.pointerId) return
+  paneDrag = undefined
+  draggingPane.value = null
+  saveWorkspaceLayout()
+}
+
+function resizePaneWithKey(event: KeyboardEvent, pane: ResizablePane) {
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+  event.preventDefault()
+  setPaneWidth(pane, paneWidth(pane) + (event.key === 'ArrowLeft' ? -16 : 16))
+  saveWorkspaceLayout()
+}
+
 const appStyle = computed(() => ({
+  '--saved-sidebar-width': workspaceLayout.value.sidebar === null ? undefined : `${workspaceLayout.value.sidebar}px`,
+  '--saved-changes-width': workspaceLayout.value.changes === null ? undefined : `${workspaceLayout.value.changes}px`,
   '--ui-font-scale': String(settings.value.fontSize / 11),
   '--ui-font-size': `${settings.value.fontSize}px`,
   '--code-font-size': `${settings.value.fontSize}px`,
@@ -567,7 +639,10 @@ onUnmounted(() => { if (refreshTimer) window.clearInterval(refreshTimer) })
   <main class="app-shell" :style="appStyle">
     <header class="topbar">
       <div class="brand"><div class="brand-mark"><img src="/mulitgit.svg" alt="" /></div><div><strong>MulitGit</strong><span>LOCAL WORKSPACE</span></div></div>
-      <div class="topbar-right"><span class="local-pill"><i></i> {{ isDesktop() ? '桌面客户端' : '本地运行' }}</span><button v-if="page === 'workspace'" class="icon-button" title="打开设置" @click="page = 'settings'">⚙</button><button v-else class="outline-button" @click="page = 'workspace'">← 返回工作台</button><button v-if="page === 'workspace'" class="icon-button" title="刷新仓库" @click="refreshRepos(false)">↻</button></div>
+      <div class="topbar-right"><button v-if="page === 'workspace'" type="button" class="icon-button"
+        aria-controls="workspace-sidebar" :aria-expanded="!workspaceLayout.collapsed"
+        :aria-label="workspaceLayout.collapsed ? '展开监控列表' : '收起监控列表'"
+        :title="workspaceLayout.collapsed ? '展开监控列表' : '收起监控列表'" @click="toggleSidebar">◫</button><span class="local-pill"><i></i> {{ isDesktop() ? '桌面客户端' : '本地运行' }}</span><button v-if="page === 'workspace'" class="icon-button" title="打开设置" @click="page = 'settings'">⚙</button><button v-else class="outline-button" @click="page = 'workspace'">← 返回工作台</button><button v-if="page === 'workspace'" class="icon-button" title="刷新仓库" @click="refreshRepos(false)">↻</button></div>
     </header>
 
     <section v-if="page === 'settings'" class="settings-page">
@@ -604,8 +679,8 @@ onUnmounted(() => { if (refreshTimer) window.clearInterval(refreshTimer) })
       </div>
     </section>
 
-    <section v-show="page === 'workspace'" class="workspace">
-      <aside class="sidebar panel">
+    <section v-show="page === 'workspace'" class="workspace" :class="{ 'sidebar-collapsed': workspaceLayout.collapsed, 'resizing-panes': draggingPane }">
+      <aside v-show="!workspaceLayout.collapsed" id="workspace-sidebar" ref="sidebarPane" class="sidebar panel">
         <div class="section-heading"><div><span class="eyebrow">WORKSPACES</span><h2>监控目录</h2></div><div class="sidebar-tools"><select v-model="repoSort" class="sort-select" aria-label="仓库排序方式" title="仓库排序方式" @change="changeRepoSort"><option value="name">名称</option><option value="created">创建时间</option><option value="modified">修改时间</option></select><button class="square-button header-action-button" title="添加监控目录" aria-label="添加监控目录" @click="addRoot"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg></button></div></div>
         <div class="root-list">
           <div role="tree" aria-label="监控目录与仓库">
@@ -618,7 +693,12 @@ onUnmounted(() => { if (refreshTimer) window.clearInterval(refreshTimer) })
         <div class="sidebar-footer"><span class="footer-dot"></span>{{ repos.length }} 个仓库 · 每 15 秒刷新</div>
       </aside>
 
-      <section class="changes panel">
+      <div v-if="!workspaceLayout.collapsed" class="pane-resize-handle" role="separator" aria-orientation="vertical"
+        aria-label="调整监控列表宽度" tabindex="0" @pointerdown="startPaneResize($event, 'sidebar')"
+        @pointermove="movePaneResize" @pointerup="finishPaneResize" @pointercancel="finishPaneResize"
+        @lostpointercapture="finishPaneResize" @keydown="resizePaneWithKey($event, 'sidebar')"></div>
+
+      <section ref="changesPane" class="changes panel">
         <template v-if="selectedRepo">
           <div class="section-heading changes-heading"><div><span class="eyebrow">{{ selectedRepo.branch }}</span><h2>变更文件 <span class="count-badge">{{ selectedRepo.files.length }}</span></h2></div><button class="icon-button small header-action-button" title="刷新" aria-label="刷新变更文件" @click="refreshRepos()"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14.7-4L4 9"/><path d="M4 5v4h4"/><path d="M4 13a8 8 0 0 0 14.7 4L20 15"/><path d="M20 19v-4h-4"/></svg></button></div>
           <div class="repo-path" :title="selectedRepo.path">{{ selectedRepo.path }}</div>
@@ -642,6 +722,11 @@ onUnmounted(() => { if (refreshTimer) window.clearInterval(refreshTimer) })
         </template>
         <div v-else class="empty-state select-repo"><div class="empty-icon">⌘</div><strong>选择一个仓库</strong><span>查看本地修改和远端状态</span></div>
       </section>
+
+      <div class="pane-resize-handle" role="separator" aria-orientation="vertical"
+        aria-label="调整文件列表宽度" tabindex="0" @pointerdown="startPaneResize($event, 'changes')"
+        @pointermove="movePaneResize" @pointerup="finishPaneResize" @pointercancel="finishPaneResize"
+        @lostpointercapture="finishPaneResize" @keydown="resizePaneWithKey($event, 'changes')"></div>
 
       <section class="inspector panel">
         <template v-if="selectedRepo">

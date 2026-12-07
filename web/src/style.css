@@ -166,3 +166,40 @@
 .tree-disclosure,.tree-disclosure-spacer{width:18px;flex:0 0 18px;text-align:center}
 .tree-disclosure{padding:3px 0}
 .tree-item-main:focus-visible,.tree-disclosure:focus-visible,.tree-item-row .root-remove:focus-visible{outline:2px solid #438263;outline-offset:1px;border-radius:3px}
+
+.workspace {
+  --sidebar-track: minmax(210px, max(210px, var(--saved-sidebar-width, 17%)));
+  --changes-track: minmax(260px, max(260px, var(--saved-changes-width, 25%)));
+  grid-template-columns: var(--sidebar-track) 12px var(--changes-track) 12px minmax(390px, 1fr);
+  gap: 0;
+}
+.workspace.sidebar-collapsed {
+  grid-template-columns: var(--changes-track) 12px minmax(390px, 1fr);
+}
+.pane-resize-handle {
+  position: relative;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+.pane-resize-handle::after {
+  position: absolute;
+  inset: 8px 4px;
+  border-radius: 4px;
+  content: '';
+}
+.pane-resize-handle:hover::after,
+.pane-resize-handle:focus-visible::after,
+.pane-resize-handle:active::after {
+  background: #86ad99;
+}
+.workspace.resizing-panes {
+  cursor: col-resize;
+  user-select: none;
+}
+@media (max-width: 1120px) {
+  .workspace {
+    --sidebar-track: minmax(210px, var(--saved-sidebar-width, 210px));
+    --changes-track: minmax(260px, var(--saved-changes-width, 280px));
+  }
+}
