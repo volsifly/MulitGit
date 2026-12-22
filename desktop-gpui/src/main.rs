@@ -35,11 +35,9 @@ fn main() {
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("MulitGit".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
+                    window_min_size: Some(size(px(900.), px(600.))),
+                    window_decorations: Some(WindowDecorations::Client),
+                    ..gpui_kit::component::TitleBar::window_options()
                 },
                 cx,
                 move |window, cx| cx.new(|cx| MulitGitApp::new(api, window, cx)),

@@ -21,3 +21,4 @@ web/dist/
 /web/wailsjs/
 
 /package.json.md5
+desktop-gpui/target/

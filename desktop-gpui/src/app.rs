@@ -4,31 +4,28 @@ use crate::terminal::{TerminalEvent, TerminalSession};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CenterTab {
+enum DetailTab {
     Diff,
     Preview,
+    Ai,
+    Terminal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiffMode {
     Unified,
     Split,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RightTab {
-    Ai,
-    Commit,
-    Terminal,
 }
 
 pub struct MulitGitApp {
@@ -42,10 +39,12 @@ pub struct MulitGitApp {
     file_detail: Option<FileDetail>,
     unified_diff: Vec<UnifiedDiffLine>,
     split_diff: Vec<SplitDiffRow>,
+    file_loading: bool,
+    file_req_seq: u64,
+    file_cache: HashMap<(String, String), (FileDetail, Vec<UnifiedDiffLine>, Vec<SplitDiffRow>)>,
 
-    center_tab: CenterTab,
+    detail_tab: DetailTab,
     diff_mode: DiffMode,
-    right_tab: RightTab,
     show_settings: bool,
 
     // AI review state
@@ -105,9 +104,11 @@ impl MulitGitApp {
             file_detail: None,
             unified_diff: Vec::new(),
             split_diff: Vec::new(),
-            center_tab: CenterTab::Diff,
+            file_loading: false,
+            file_req_seq: 0,
+            file_cache: HashMap::new(),
+            detail_tab: DetailTab::Diff,
             diff_mode: DiffMode::Unified,
-            right_tab: RightTab::Ai,
             show_settings: false,
             ai_scope_all: false,
             ai_messages: Vec::new(),
@@ -291,7 +292,7 @@ impl MulitGitApp {
         })
         .detach();
 
-        if self.right_tab == RightTab::Terminal {
+        if self.detail_tab == DetailTab::Terminal {
             self.ensure_terminal_connected(cx);
         }
         cx.notify();
@@ -302,17 +303,45 @@ impl MulitGitApp {
             return;
         };
         self.selected_file = Some(file_path.clone());
+        self.file_req_seq = self.file_req_seq.wrapping_add(1);
+        let req_seq = self.file_req_seq;
+
+        let cache_key = (repo_path.clone(), file_path.clone());
+        if let Some((detail, unified, split)) = self.file_cache.get(&cache_key).cloned() {
+            self.file_detail = Some(detail);
+            self.unified_diff = unified;
+            self.split_diff = split;
+            self.file_loading = false;
+            self.error_text = None;
+            cx.notify();
+            return;
+        }
+
+        self.file_loading = true;
+        cx.notify();
+
         let api = self.api.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { api.get_file(&repo_path, &file_path) })
+                .spawn(async move {
+                    let detail = api.get_file(&repo_path, &file_path)?;
+                    let unified = parse_unified(&detail.diff);
+                    let split = to_split_rows(&unified);
+                    anyhow::Ok((detail, unified, split))
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                if app.file_req_seq != req_seq {
+                    return;
+                }
+                app.file_loading = false;
                 match res {
-                    Ok(detail) => {
-                        app.unified_diff = parse_unified(&detail.diff);
-                        app.split_diff = to_split_rows(&app.unified_diff);
+                    Ok((detail, unified, split)) => {
+                        app.file_cache
+                            .insert(cache_key, (detail.clone(), unified.clone(), split.clone()));
+                        app.unified_diff = unified;
+                        app.split_diff = split;
                         app.file_detail = Some(detail);
                         app.error_text = None;
                     }
@@ -713,214 +742,212 @@ impl MulitGitApp {
         .detach();
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let repo_summary = self
-            .current_repo()
-            .map(|r| {
-                format!(
-                    "{}  ·  {}  (↑{} ↓{})",
-                    r.name, r.branch, r.ahead, r.behind
-                )
-            })
-            .unwrap_or_else(|| "未选择仓库".to_string());
-
-        div()
-            .h(px(46.))
-            .w_full()
-            .px_3()
-            .flex()
-            .items_center()
-            .justify_between()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.secondary)
+    fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        gpui_kit::component::TitleBar::new()
+            .bg(rgb(0xf4f6f5))
+            .border_b_0()
             .child(
                 div()
+                    .flex_1()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .justify_between()
+                    .pr_2()
                     .child(
                         div()
-                            .font_semibold()
-                            .text_sm()
-                            .text_color(theme.foreground)
-                            .child("MulitGit · GPUI"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(22.))
+                                    .h(px(22.))
+                                    .rounded_md()
+                                    .bg(rgb(0x233d33))
+                                    .text_color(rgb(0xffffff))
+                                    .text_xs()
+                                    .font_bold()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child("M"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .text_sm()
+                                            .text_color(rgb(0x1f2937))
+                                            .child("MulitGit"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0x8a9992))
+                                            .child("LOCAL WORKSPACE"),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(repo_summary),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("btn-refresh")
-                            .small()
-                            .outline()
-                            .label("刷新")
-                            .loading(self.loading)
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_repos(cx))),
-                    )
-                    .child(
-                        Button::new("btn-fetch")
-                            .small()
-                            .outline()
-                            .label("Fetch")
-                            .on_click(cx.listener(|this, _, _, cx| this.run_repo_git_op("fetch", cx))),
-                    )
-                    .child(
-                        Button::new("btn-pull")
-                            .small()
-                            .outline()
-                            .label("Pull")
-                            .on_click(cx.listener(|this, _, _, cx| this.run_repo_git_op("pull", cx))),
-                    )
-                    .child(
-                        Button::new("btn-push")
-                            .small()
-                            .primary()
-                            .label("Push")
-                            .on_click(cx.listener(|this, _, _, cx| this.run_repo_git_op("push", cx))),
-                    )
-                    .child(
-                        Button::new("btn-settings")
-                            .small()
-                            .ghost()
-                            .label(if self.show_settings { "关闭设置" } else { "设置" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_settings = !this.show_settings;
-                                cx.notify();
-                            })),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(rgb(0xffffff))
+                                    .border_1()
+                                    .border_color(rgb(0xe2e8e5))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .text_color(rgb(0x2f6f52))
+                                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(0x22c55e)))
+                                    .child("本地运行"),
+                            )
+                            .child(
+                                Button::new("btn-settings")
+                                    .xsmall()
+                                    .when(self.show_settings, |b| b.primary())
+                                    .when(!self.show_settings, |b| b.ghost())
+                                    .label("设置")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_settings = !this.show_settings;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-refresh")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("刷新")
+                                    .loading(self.loading)
+                                    .on_click(cx.listener(|this, _, _, cx| this.refresh_repos(cx))),
+                            ),
                     ),
             )
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_workspaces_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected_repo = self.selected_repo.clone();
-        let selected_file = self.selected_file.clone();
-        let current_files = self
-            .current_repo()
-            .map(|r| r.files.clone())
-            .unwrap_or_default();
 
         div()
-            .w(px(280.))
-            .h_full()
+            .size_full()
             .flex()
             .flex_col()
-            .border_r_1()
-            .border_color(theme.border)
-            .bg(theme.background)
-            // Watch roots header
+            .rounded_lg()
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(rgb(0xe5e9e7))
+            .overflow_hidden()
             .child(
                 div()
-                    .px_3()
-                    .py_2()
+                    .px_3p5()
+                    .pt_3()
+                    .pb_2p5()
                     .flex()
-                    .items_center()
+                    .items_end()
                     .justify_between()
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(rgb(0xf0f3f1))
                     .child(
                         div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("监控目录 ({})", self.roots.len())),
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(div().text_xs().text_color(rgb(0x8a9992)).child("WORKSPACES"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(rgb(0x1f2937))
+                                    .child("监控目录"),
+                            ),
                     )
                     .child(
                         Button::new("btn-add-root")
                             .xsmall()
                             .outline()
-                            .label("+ 目录")
+                            .label("+")
                             .on_click(cx.listener(|this, _, _, cx| this.add_watch_root(cx))),
                     ),
             )
-            // Watch roots list
-            .child(
-                div()
-                    .max_h(px(110.))
-                    .overflow_y_scrollbar()
-                    .px_2()
-                    .py_1()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .children(self.roots.iter().enumerate().map(|(idx, root)| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .px_1()
-                            .py_0p5()
-                            .rounded_sm()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(theme.muted_foreground)
-                                    .child(root.clone()),
-                            )
-                            .child(
-                                Button::new(("rm-root", idx))
-                                    .xsmall()
-                                    .ghost()
-                                    .label("×")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_watch_root(idx, cx);
-                                    })),
-                            )
-                    })),
-            )
-            // Repositories list
-            .child(
-                div()
-                    .px_3()
-                    .py_1p5()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("Git 仓库 ({})", self.repos.len())),
-            )
+            .when(!self.roots.is_empty(), |el| {
+                el.child(
+                    div()
+                        .max_h(px(90.))
+                        .overflow_y_scrollbar()
+                        .px_2p5()
+                        .py_1p5()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .border_b_1()
+                        .border_color(rgb(0xf0f3f1))
+                        .children(self.roots.iter().enumerate().map(|(idx, root)| {
+                            let short = root.rsplit('/').next().unwrap_or(root);
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(rgb(0x5f7068))
+                                        .child(format!("📁 {}", short)),
+                                )
+                                .child(
+                                    Button::new(("rm-root", idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("×")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_watch_root(idx, cx);
+                                        })),
+                                )
+                        })),
+                )
+            })
             .child(
                 div()
                     .flex_1()
-                    .min_h(px(140.))
                     .overflow_y_scrollbar()
                     .px_2()
-                    .pb_2()
+                    .py_2()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(theme.border)
+                    .gap_0p5()
                     .children(self.repos.iter().enumerate().map(|(idx, repo)| {
                         let is_selected = selected_repo.as_deref() == Some(repo.path.as_str());
                         let path = repo.path.clone();
-                        let badge = if repo.dirty {
-                            format!("● {}", repo.files.len())
+                        let dot_color = if repo.dirty {
+                            rgb(0xdc4c3e)
                         } else {
-                            "clean".to_string()
+                            rgb(0xcbd5d0)
                         };
+
                         div()
                             .id(("repo-item", idx))
-                            .px_2()
+                            .px_2p5()
                             .py_1p5()
                             .rounded_md()
                             .cursor_pointer()
-                            .when(is_selected, |el| el.bg(theme.accent))
-                            .hover(|s| s.bg(theme.secondary))
+                            .when(is_selected, |el| el.bg(rgb(0xeaf4ef)))
+                            .when(!is_selected, |el| el.hover(|s| s.bg(rgb(0xf6f8f7))))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select_repo(path.clone(), cx);
                             }))
@@ -928,149 +955,506 @@ impl MulitGitApp {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
+                                    .gap_2()
+                                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_color))
                                     .child(
                                         div()
+                                            .flex_1()
                                             .text_sm()
                                             .font_medium()
                                             .truncate()
-                                            .text_color(theme.foreground)
+                                            .text_color(if is_selected {
+                                                rgb(0x1e563c)
+                                            } else {
+                                                rgb(0x2d3732)
+                                            })
                                             .child(repo.name.clone()),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(if repo.dirty {
-                                                rgb(0xd97706).into()
-                                            } else {
-                                                theme.muted_foreground
-                                            })
-                                            .child(badge),
-                                    ),
+                                    .when(repo.dirty, |row| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0xdc4c3e))
+                                                .child(format!("{}", repo.files.len())),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
+                                    .pl_3p5()
                                     .text_xs()
                                     .truncate()
-                                    .text_color(theme.muted_foreground)
+                                    .text_color(rgb(0x8a9992))
                                     .child(repo.branch.clone()),
                             )
                     })),
             )
-            // Changed files list
             .child(
                 div()
                     .px_3()
-                    .py_1p5()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("变更文件 ({})", current_files.len())),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_y_scrollbar()
-                    .px_2()
-                    .pb_2()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(0xf0f3f1))
                     .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(current_files.into_iter().enumerate().map(|(idx, file)| {
-                        let is_selected = selected_file.as_deref() == Some(file.path.as_str());
-                        let checked = self.selected_commit_files.contains(&file.path);
-                        let path_for_select = file.path.clone();
-                        let path_for_check = file.path.clone();
-                        let path_for_discard = file.path.clone();
-
-                        div()
-                            .id(("file-item", idx))
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .when(is_selected, |el| el.bg(theme.accent))
-                            .hover(|s| s.bg(theme.secondary))
-                            .child(Checkbox::new(("chk-file", idx)).checked(checked).on_click(
-                                cx.listener(move |this, next: &bool, _, cx| {
-                                    if *next {
-                                        this.selected_commit_files.insert(path_for_check.clone());
-                                    } else {
-                                        this.selected_commit_files.remove(&path_for_check);
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .id(("file-open", idx))
-                                    .flex_1()
-                                    .cursor_pointer()
-                                    .overflow_hidden()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_file(path_for_select.clone(), cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .truncate()
-                                            .text_color(theme.foreground)
-                                            .child(file.path.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!("{} {}", file.code.trim(), file.status)),
-                                    ),
-                            )
-                            .child(
-                                Button::new(("discard-file", idx))
-                                    .xsmall()
-                                    .ghost()
-                                    .label("撤销")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.discard_file(path_for_discard.clone(), cx);
-                                    })),
-                            )
-                    })),
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(rgb(0x8a9992))
+                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(0x22c55e)))
+                    .child(format!("{} 个仓库 · 已连接", self.repos.len())),
             )
     }
 
-    fn render_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_changes_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let header_title = self
-            .file_detail
-            .as_ref()
-            .map(|f| f.path.clone())
-            .unwrap_or_else(|| "请选择左侧变更文件查看 Diff 或预览".to_string());
+        let current_repo = self.current_repo();
+        let branch_name = current_repo
+            .map(|r| r.branch.clone())
+            .unwrap_or_else(|| "-".to_string());
+        let repo_path = current_repo
+            .map(|r| r.path.clone())
+            .unwrap_or_else(|| "未选择仓库".to_string());
+        let current_files = current_repo.map(|r| r.files.clone()).unwrap_or_default();
+        let total_files = current_files.len();
+        let selected_count = self.selected_commit_files.len();
+        let selected_file = self.selected_file.clone();
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(rgb(0xe5e9e7))
+            .overflow_hidden()
+            .child(
+                v_resizable("changes-split")
+                    .child(
+                        resizable_panel().child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .px_3p5()
+                                        .pt_3()
+                                        .pb_2p5()
+                                        .border_b_1()
+                                        .border_color(rgb(0xf0f3f1))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(rgb(0x8a9992))
+                                                                .child(branch_name),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .child(
+                                                                    div()
+                                                                        .text_sm()
+                                                                        .font_semibold()
+                                                                        .text_color(rgb(0x1f2937))
+                                                                        .child("变更文件"),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py_0p5()
+                                                                        .rounded_full()
+                                                                        .bg(rgb(0xf0f3f1))
+                                                                        .text_xs()
+                                                                        .text_color(rgb(0x5f7068))
+                                                                        .child(format!(
+                                                                            "{total_files}"
+                                                                        )),
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    Button::new("btn-refresh-files")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("↻")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.file_cache.clear();
+                                                            this.refresh_repos(cx);
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .truncate()
+                                                .text_color(rgb(0x9ca8a2))
+                                                .child(repo_path),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px_3p5()
+                                        .py_2()
+                                        .border_b_1()
+                                        .border_color(rgb(0xf0f3f1))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .text_color(rgb(0x6b7c74))
+                                        .child(
+                                            Checkbox::new("chk-select-all")
+                                                .checked(
+                                                    total_files > 0
+                                                        && selected_count == total_files,
+                                                )
+                                                .label("全选")
+                                                .on_click(cx.listener(|this, next: &bool, _, cx| {
+                                                    if *next {
+                                                        if let Some(repo) = this.current_repo() {
+                                                            this.selected_commit_files = repo
+                                                                .files
+                                                                .iter()
+                                                                .map(|f| f.path.clone())
+                                                                .collect();
+                                                        }
+                                                    } else {
+                                                        this.selected_commit_files.clear();
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(format!("{selected_count} 已选")),
+                                )
+                                .child(if current_files.is_empty() {
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_2()
+                                        .px_4()
+                                        .child(
+                                            div()
+                                                .w(px(32.))
+                                                .h(px(32.))
+                                                .rounded_md()
+                                                .bg(rgb(0xeaf4ef))
+                                                .text_color(rgb(0x2f7d57))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_sm()
+                                                .font_bold()
+                                                .child("✓"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(rgb(0x374151))
+                                                .child("工作区干净"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x9ca8a2))
+                                                .child("当前仓库没有待提交修改"),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex_1()
+                                        .overflow_y_scrollbar()
+                                        .px_2()
+                                        .py_1p5()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .children({
+                                            const MAX_VISIBLE_FILES: usize = 200;
+                                            let truncated = total_files > MAX_VISIBLE_FILES;
+                                            let mut rows: Vec<AnyElement> = current_files
+                                                .into_iter()
+                                                .take(MAX_VISIBLE_FILES)
+                                                .enumerate()
+                                                .map(|(idx, file)| {
+                                                    let is_selected = selected_file.as_deref()
+                                                        == Some(file.path.as_str());
+                                                    let checked = self
+                                                        .selected_commit_files
+                                                        .contains(&file.path);
+                                                    let path_for_select = file.path.clone();
+                                                    let path_for_check = file.path.clone();
+                                                    let path_for_discard = file.path.clone();
+
+                                                    div()
+                                                        .id(("file-item", idx))
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .when(is_selected, |el| {
+                                                            el.bg(rgb(0xeaf4ef))
+                                                        })
+                                                        .when(!is_selected, |el| {
+                                                            el.hover(|s| s.bg(rgb(0xf6f8f7)))
+                                                        })
+                                                        .child(
+                                                            Checkbox::new(("chk-file", idx))
+                                                                .checked(checked)
+                                                                .on_click(cx.listener(
+                                                                    move |this, next: &bool, _, cx| {
+                                                                        if *next {
+                                                                            this.selected_commit_files
+                                                                                .insert(
+                                                                                    path_for_check
+                                                                                        .clone(),
+                                                                                );
+                                                                        } else {
+                                                                            this.selected_commit_files
+                                                                                .remove(
+                                                                                    &path_for_check,
+                                                                                );
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id(("file-open", idx))
+                                                                .flex_1()
+                                                                .cursor_pointer()
+                                                                .overflow_hidden()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.select_file(
+                                                                            path_for_select.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .truncate()
+                                                                        .text_color(
+                                                                            theme.foreground,
+                                                                        )
+                                                                        .child(file.path.clone()),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(rgb(0x8a9992))
+                                                                        .child(format!(
+                                                                            "{} {}",
+                                                                            file.code.trim(),
+                                                                            file.status
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            Button::new(("discard-file", idx))
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .label("撤销")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.file_cache.clear();
+                                                                        this.discard_file(
+                                                                            path_for_discard
+                                                                                .clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .into_any_element()
+                                                })
+                                                .collect();
+                                            if truncated {
+                                                rows.push(
+                                                    div()
+                                                        .px_2()
+                                                        .py_2()
+                                                        .text_xs()
+                                                        .text_color(rgb(0x8a9992))
+                                                        .child(format!(
+                                                            "共 {} 个变更文件，为保证流畅仅展示前 {} 条（建议检查 .gitignore）",
+                                                            total_files, MAX_VISIBLE_FILES
+                                                        ))
+                                                        .into_any_element(),
+                                                );
+                                            }
+                                            rows
+                                        })
+                                        .into_any_element()
+                                }),
+                        ),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(210.))
+                            .size_range(px(130.)..px(460.))
+                            .child(
+                                div()
+                                    .size_full()
+                                    .p_3()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(rgb(0x8a9992))
+                                                    .child("COMMIT MESSAGE"),
+                                            )
+                                            .child(
+                                                Button::new("btn-ai-commit")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label(if self.commit_busy {
+                                                        "生成中..."
+                                                    } else {
+                                                        "✦ AI 起草"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.generate_commit_message(
+                                                                window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_h(px(60.))
+                                            .child(Textarea::new(&self.commit_input).h_full()),
+                                    )
+                                    .child(
+                                        Button::new("btn-do-commit")
+                                            .small()
+                                            .primary()
+                                            .w_full()
+                                            .label(if self.commit_busy {
+                                                "提交中...".to_string()
+                                            } else {
+                                                format!("提交 {} 个文件", selected_count)
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.file_cache.clear();
+                                                this.submit_commit(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_repository_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let repo = self.current_repo();
+        let repo_name = repo
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| "未选择仓库".to_string());
+        let branch = repo
+            .map(|r| r.branch.clone())
+            .unwrap_or_else(|| "-".to_string());
+        let (dirty, file_count, ahead, behind) = repo
+            .map(|r| (r.dirty, r.files.len(), r.ahead, r.behind))
+            .unwrap_or((false, 0, 0, 0));
+        let remote_status = if ahead == 0 && behind == 0 {
+            "已同步".to_string()
+        } else {
+            format!("领先 {} · 落后 {}", ahead, behind)
+        };
+        let local_status = if dirty {
+            format!("{} 个待提交变更", file_count)
+        } else {
+            "工作区干净".to_string()
+        };
 
         div()
             .flex_1()
             .h_full()
             .flex()
             .flex_col()
+            .rounded_lg()
+            .bg(rgb(0xffffff))
+            .border_1()
+            .border_color(rgb(0xe5e9e7))
             .overflow_hidden()
-            .bg(theme.background)
-            // Header bar
             .child(
                 div()
-                    .h(px(40.))
-                    .px_3()
+                    .px_5()
+                    .pt_3p5()
+                    .pb_2p5()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .justify_between()
-                    .border_b_1()
-                    .border_color(theme.border)
                     .child(
                         div()
-                            .text_xs()
-                            .font_medium()
-                            .truncate()
-                            .text_color(theme.foreground)
-                            .child(header_title),
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_xs().text_color(rgb(0x8a9992)).child("REPOSITORY"))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_semibold()
+                                    .text_color(rgb(0x1f2937))
+                                    .child(repo_name),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(0xf0f3f1))
+                                            .text_color(rgb(0x2d3732))
+                                            .child(branch.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(0x8a9992))
+                                            .child(remote_status.clone()),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
@@ -1078,60 +1462,213 @@ impl MulitGitApp {
                             .items_center()
                             .gap_1p5()
                             .child(
+                                Button::new("btn-fetch")
+                                    .xsmall()
+                                    .outline()
+                                    .label("检查远端")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_repo_git_op("fetch", cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-pull")
+                                    .xsmall()
+                                    .outline()
+                                    .label("拉取")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_repo_git_op("pull", cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-push")
+                                    .xsmall()
+                                    .primary()
+                                    .label("推送")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_repo_git_op("push", cx)
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .px_5()
+                    .h(px(36.))
+                    .border_b_1()
+                    .border_color(rgb(0xf0f3f1))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
                                 Button::new("tab-diff")
                                     .xsmall()
-                                    .when(self.center_tab == CenterTab::Diff, |b| b.primary())
-                                    .when(self.center_tab != CenterTab::Diff, |b| b.ghost())
+                                    .when(self.detail_tab == DetailTab::Diff, |b| b.primary())
+                                    .when(self.detail_tab != DetailTab::Diff, |b| b.ghost())
                                     .label("Diff")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.center_tab = CenterTab::Diff;
+                                        this.detail_tab = DetailTab::Diff;
                                         cx.notify();
                                     })),
                             )
                             .child(
                                 Button::new("tab-preview")
                                     .xsmall()
-                                    .when(self.center_tab == CenterTab::Preview, |b| b.primary())
-                                    .when(self.center_tab != CenterTab::Preview, |b| b.ghost())
+                                    .when(self.detail_tab == DetailTab::Preview, |b| b.primary())
+                                    .when(self.detail_tab != DetailTab::Preview, |b| b.ghost())
                                     .label("文件预览")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.center_tab = CenterTab::Preview;
+                                        this.detail_tab = DetailTab::Preview;
                                         cx.notify();
                                     })),
                             )
-                            .when(self.center_tab == CenterTab::Diff, |row| {
-                                row.child(
-                                    Button::new("toggle-diff-mode")
-                                        .xsmall()
-                                        .outline()
-                                        .label(match self.diff_mode {
-                                            DiffMode::Unified => "切换并排",
-                                            DiffMode::Split => "切换统一",
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.diff_mode = match this.diff_mode {
-                                                DiffMode::Unified => DiffMode::Split,
-                                                DiffMode::Split => DiffMode::Unified,
-                                            };
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                            .child(
+                                Button::new("tab-ai")
+                                    .xsmall()
+                                    .when(self.detail_tab == DetailTab::Ai, |b| b.primary())
+                                    .when(self.detail_tab != DetailTab::Ai, |b| b.ghost())
+                                    .label("✦ AI 总结")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.detail_tab = DetailTab::Ai;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("tab-term")
+                                    .xsmall()
+                                    .when(self.detail_tab == DetailTab::Terminal, |b| b.primary())
+                                    .when(self.detail_tab != DetailTab::Terminal, |b| b.ghost())
+                                    .label("命令行")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.detail_tab = DetailTab::Terminal;
+                                        this.ensure_terminal_connected(cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(
+                        self.detail_tab == DetailTab::Diff && self.file_detail.is_some(),
+                        |row| {
+                            row.child(
+                                Button::new("toggle-diff-mode")
+                                    .xsmall()
+                                    .outline()
+                                    .label(match self.diff_mode {
+                                        DiffMode::Unified => "切换并排",
+                                        DiffMode::Split => "切换统一",
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.diff_mode = match this.diff_mode {
+                                            DiffMode::Unified => DiffMode::Split,
+                                            DiffMode::Split => DiffMode::Unified,
+                                        };
+                                        cx.notify();
+                                    })),
+                            )
+                        },
                     ),
             )
-            // Body
+            .child(match self.detail_tab {
+                DetailTab::Diff => {
+                    if self.file_detail.is_none() {
+                        self.render_overview_cards(branch, local_status, remote_status)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .overflow_y_scrollbar()
+                            .p_3()
+                            .child(match self.diff_mode {
+                                DiffMode::Unified => self.render_unified_diff(cx).into_any_element(),
+                                DiffMode::Split => self.render_split_diff(cx).into_any_element(),
+                            })
+                            .into_any_element()
+                    }
+                }
+                DetailTab::Preview => {
+                    if self.file_detail.is_none() {
+                        self.render_overview_cards(branch, local_status, remote_status)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .overflow_y_scrollbar()
+                            .p_3()
+                            .child(self.render_file_preview(cx))
+                            .into_any_element()
+                    }
+                }
+                DetailTab::Ai => div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_ai_tab(cx))
+                    .into_any_element(),
+                DetailTab::Terminal => div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_terminal_tab(cx))
+                    .into_any_element(),
+            })
+    }
+
+    fn render_overview_cards(
+        &self,
+        branch: String,
+        local_status: String,
+        remote_status: String,
+    ) -> impl IntoElement {
+        let card = |title: &'static str, value: String| {
+            div()
+                .flex_1()
+                .p_3p5()
+                .rounded_lg()
+                .bg(rgb(0xffffff))
+                .border_1()
+                .border_color(rgb(0xeaeceb))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_xs().text_color(rgb(0x8a9992)).child(title))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(rgb(0x1f2937))
+                        .child(value),
+                )
+        };
+
+        div()
+            .flex_1()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3p5()
             .child(
                 div()
-                    .flex_1()
-                    .overflow_y_scrollbar()
-                    .p_3()
-                    .child(match self.center_tab {
-                        CenterTab::Diff => match self.diff_mode {
-                            DiffMode::Unified => self.render_unified_diff(cx).into_any_element(),
-                            DiffMode::Split => self.render_split_diff(cx).into_any_element(),
-                        },
-                        CenterTab::Preview => self.render_file_preview(cx).into_any_element(),
-                    }),
+                    .flex()
+                    .gap_3()
+                    .child(card("当前分支", branch))
+                    .child(card("本地状态", local_status))
+                    .child(card("远端状态", remote_status)),
+            )
+            .child(
+                div()
+                    .px_3p5()
+                    .py_2p5()
+                    .rounded_md()
+                    .bg(rgb(0xf4f6f5))
+                    .text_xs()
+                    .text_color(rgb(0x5f7068))
+                    .child("选择左侧变更文件，可查看差异、预览内容和 AI 总结。"),
             )
     }
 
@@ -1256,6 +1793,9 @@ impl MulitGitApp {
                 .text_color(theme.muted_foreground)
                 .child("该文件为二进制或图片资源，请在 Diff / 原生查看器中打开。");
         }
+        let is_markdown = detail.path.to_ascii_lowercase().ends_with(".md")
+            || detail.path.to_ascii_lowercase().ends_with(".markdown");
+
         div()
             .flex()
             .flex_col()
@@ -1268,82 +1808,18 @@ impl MulitGitApp {
                         .child("提示：文件超过 512 KB，当前仅预览前段内容。"),
                 )
             })
-            .child(
+            .child(if is_markdown {
+                TextView::markdown(("md-preview", self.file_req_seq), detail.preview.clone())
+                    .selectable(true)
+                    .into_any_element()
+            } else {
                 div()
                     .font_family("monospace")
                     .text_xs()
                     .text_color(theme.foreground)
-                    .child(detail.preview.clone()),
-            )
-    }
-
-    fn render_right_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-
-        div()
-            .w(px(380.))
-            .h_full()
-            .flex()
-            .flex_col()
-            .border_l_1()
-            .border_color(theme.border)
-            .bg(theme.background)
-            // Tab bar
-            .child(
-                div()
-                    .h(px(40.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        Button::new("rtab-ai")
-                            .xsmall()
-                            .when(self.right_tab == RightTab::Ai, |b| b.primary())
-                            .when(self.right_tab != RightTab::Ai, |b| b.ghost())
-                            .label("AI 审查")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.right_tab = RightTab::Ai;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("rtab-commit")
-                            .xsmall()
-                            .when(self.right_tab == RightTab::Commit, |b| b.primary())
-                            .when(self.right_tab != RightTab::Commit, |b| b.ghost())
-                            .label("提交")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.right_tab = RightTab::Commit;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("rtab-term")
-                            .xsmall()
-                            .when(self.right_tab == RightTab::Terminal, |b| b.primary())
-                            .when(self.right_tab != RightTab::Terminal, |b| b.ghost())
-                            .label("命令行")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.right_tab = RightTab::Terminal;
-                                this.ensure_terminal_connected(cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .p_3()
-                    .child(match self.right_tab {
-                        RightTab::Ai => self.render_ai_tab(cx).into_any_element(),
-                        RightTab::Commit => self.render_commit_tab(cx).into_any_element(),
-                        RightTab::Terminal => self.render_terminal_tab(cx).into_any_element(),
-                    }),
-            )
+                    .child(detail.preview.clone())
+                    .into_any_element()
+            })
     }
 
     fn render_ai_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1702,21 +2178,52 @@ impl Render for MulitGitApp {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.background)
+            .bg(rgb(0xf4f6f5))
             .text_color(theme.foreground)
-            .child(self.render_toolbar(cx))
+            .child(self.render_titlebar(cx))
             .when(self.show_settings, |el| el.child(self.render_settings_bar(cx)))
             .child(
                 div()
                     .flex_1()
                     .w_full()
+                    .px_2p5()
+                    .pb_2p5()
                     .overflow_hidden()
-                    .flex()
-                    .child(self.render_sidebar(cx))
-                    .child(self.render_center(cx))
-                    .child(self.render_right_panel(cx)),
+                    .child(
+                        h_resizable("main-layout")
+                            .child(
+                                resizable_panel()
+                                    .size(px(250.))
+                                    .size_range(px(180.)..px(420.))
+                                    .child(
+                                        div()
+                                            .size_full()
+                                            .pr_1p5()
+                                            .child(self.render_workspaces_pane(cx)),
+                                    ),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .size(px(330.))
+                                    .size_range(px(240.)..px(520.))
+                                    .child(
+                                        div()
+                                            .size_full()
+                                            .px_1p5()
+                                            .child(self.render_changes_pane(cx)),
+                                    ),
+                            )
+                            .child(
+                                resizable_panel().child(
+                                    div()
+                                        .size_full()
+                                        .pl_1p5()
+                                        .child(self.render_repository_pane(cx)),
+                                ),
+                            ),
+                    ),
             )
-            .child(self.render_statusbar(cx))
+            .when(self.error_text.is_some(), |el| el.child(self.render_statusbar(cx)))
     }
 }
 
